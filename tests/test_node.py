@@ -148,3 +148,34 @@ def test_gpu_page_and_api_are_open_but_admin_api_is_not(tmp_path, monkeypatch):
     r = c.get("/api/gpus")
     assert r.status_code == 200 and r.json()["gpus"] == []
     assert c.get("/api/overview").status_code == 401
+
+
+def test_image_mode_frees_the_gpu_and_gives_it_back(agent):
+    node = agent.Node("tok")
+    fake = FakeBackend(loaded="gemma")
+    node.backends = {"llamacpp": fake}
+    node.tick()
+    assert node.state == "ready"
+    node.release_gpu()
+    assert fake.stopped and node.image_mode
+    node.tick()                                    # the watchdog leaves the GPU to the image model
+    assert node.state == "image" and fake.loaded_id is None
+    node.restore_gpu()
+    assert not node.image_mode and node.state == "loading"
+
+
+def test_image_route_is_off_without_config(agent):
+    from fastapi.testclient import TestClient
+    c = TestClient(agent.create_app("secret"))
+    assert c.post("/v1/images/generations", json={"prompt": "a cat"}).status_code == 404
+
+
+def test_image_server_command_and_missing_files(tmp_path):
+    from homellm.node.images import ImageServer
+    cfg = {"server_bin": str(tmp_path / "sd-server"), "diffusion_model": "m.gguf", "llm": "l.gguf", "vae": "v.st"}
+    srv = ImageServer.__new__(ImageServer)
+    srv.cfg = cfg
+    cmd = srv.command()
+    assert cmd[cmd.index("--steps") + 1] == "4" and cmd[cmd.index("--cfg-scale") + 1] == "1.0"
+    assert cmd[cmd.index("--listen-ip") + 1] == "127.0.0.1" and "--offload-to-cpu" in cmd
+    assert str(tmp_path / "sd-server") in srv.missing()

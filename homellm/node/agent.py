@@ -18,7 +18,7 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Body, Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel
 from zeroconf import IPVersion, ServiceInfo
 from zeroconf.asyncio import AsyncZeroconf
@@ -39,6 +39,7 @@ from ..common import (
     save_yaml,
 )
 from .backends import Backend, BackendError, build_backends
+from .images import UNIT as IMAGE_UNIT, ImageError, ImageServer
 
 log = logging.getLogger("homellm.node")
 
@@ -81,6 +82,29 @@ class Node:
         self.engine_busy = threading.Lock()
         for note in migration:
             self.event("info", f"config upgrade: {note}")
+        # image mode: the GPU draws pictures on demand, the active profile's engine stopped meanwhile (images.py)
+        self.image_mode = False
+        self.images: ImageServer | None = None
+        if self.cfg.get("images"):
+            subprocess.run(["systemctl", "--user", "stop", IMAGE_UNIT], capture_output=True, timeout=60)
+            self.images = ImageServer(self.cfg["images"], self.release_gpu, self.restore_gpu, self.event)
+
+    def release_gpu(self) -> None:
+        """Stop every engine and keep the watchdog from loading one until ``restore_gpu``."""
+        with self.lock:
+            self.image_mode = True
+            self.state = "image"
+        for b in self.backends.values():
+            if b.available() and self._backend_busy(b):
+                b.stop()
+
+    def restore_gpu(self) -> None:
+        with self.lock:
+            was = self.image_mode
+            self.image_mode = False
+            if was:
+                self.state = "loading"
+        self.wake.set()
 
     # ---- profiles -------------------------------------------------------------------------------------------
     def profiles(self) -> dict[str, dict[str, Any]]:
@@ -149,6 +173,9 @@ class Node:
         self.check_oom()
         self.check_memory()
         with self.lock:
+            if self.image_mode:   # the image model holds the GPU; the profile loads again when it is done
+                self.state = "image"
+                return
             active = self.active
         if not active and not self.stop_requested:
             active = self.adopt_loaded()
@@ -438,6 +465,20 @@ def create_app(token: str) -> FastAPI:
         job_id = node.new_job("engine", f"llama.cpp {body.version or 'latest'} {body.flavor or ''}".strip())
         threading.Thread(target=run_engine_install, args=(node, body, job_id), daemon=True).start()
         return {"ok": True, "job": job_id}
+
+    @app.post("/v1/images/generations")
+    def images(body: dict = Body(...), authorization: str | None = Header(None)):
+        """OpenAI-compatible image generation on this node's GPU (image mode, images.py). Open on the LAN like the
+        engine's own port, unless node.yaml sets images.key."""
+        if node.images is None:
+            raise HTTPException(404, "image mode is not configured on this node (node.yaml images:)")
+        key = node.images.cfg.get("key")
+        if key and authorization != f"Bearer {key}":
+            raise HTTPException(401, "a key is required")
+        try:
+            return node.images.generate(body)
+        except ImageError as e:
+            raise HTTPException(503, str(e))
 
     @app.get("/logs", dependencies=[auth])
     def logs(lines: int = 100):
