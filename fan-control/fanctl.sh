@@ -83,13 +83,13 @@ if [[ $MODE == switch ]]; then
     exit 0
   fi
   sleeper=""
-  cleanup() {
+  switch_cleanup() {
     trap - EXIT INT TERM
     [[ -n $sleeper ]] && kill "$sleeper" 2>/dev/null
     echo "$AUTO_ENABLE" > "$E"
     exit 0
   }
-  trap cleanup EXIT INT TERM
+  trap switch_cleanup EXIT INT TERM
   echo "fanctl: $conf: switch mode on $E, full at ${SWITCH_ON}C, auto at ${SWITCH_OFF}C, hold ${SWITCH_HOLD}s"
   full=0; since=0; failsafe=0; n=0
   while true; do
