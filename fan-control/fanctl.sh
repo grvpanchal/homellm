@@ -31,6 +31,11 @@ GPU_CURVE=(); CPU_CURVE=()          # TEMP:PWM points, linear in between, 255 pa
 CPU_PANIC=93                        # instantaneous CPU temp that forces CPU headers to 255
 CPU_AVG_SAMPLES=5                   # CPU curve uses this many samples of moving average (5 x 3 s = 15 s)
 LOG_EVERY=100                       # print a status line every N intervals (0 = never)
+MODE=curve                          # curve: pwm duty per header; switch: one enable file, full speed or BIOS auto
+SWITCH_HEADER=""                    # switch mode: N of the pwmN_enable file to flip
+SWITCH_FULL=0                       # switch mode: pwmN_enable value for full speed (hp-wmi: 0)
+SWITCH_ON=70; SWITCH_OFF=62         # switch mode: full speed at >= ON C on the hottest GPU, back to auto at <= OFF C
+SWITCH_HOLD=60                      # switch mode: seconds to stay at full speed before auto is allowed again
 # shellcheck source=/dev/null
 . "$conf"
 MIXED_MIN=${MIXED_MIN:-$CPU_MIN}
@@ -46,8 +51,11 @@ read -ra FX <<< "$FIXED"
 CONTROLLED=("${GH[@]}" "${CPH[@]}" "${MH[@]}")
 
 [[ -n $CHIP ]] || die "$conf: CHIP is not set"
-(( ${#GH[@]} > 0 )) || die "$conf: GPU_HEADERS is empty (headers not identified yet?)"
-(( ${#GPU_CURVE[@]} > 0 && ${#CPU_CURVE[@]} > 0 )) || die "$conf: GPU_CURVE and CPU_CURVE are required"
+[[ $MODE == curve || $MODE == switch ]] || die "$conf: MODE must be curve or switch, not '$MODE'"
+if [[ $MODE == curve ]]; then
+  (( ${#GH[@]} > 0 )) || die "$conf: GPU_HEADERS is empty (headers not identified yet?)"
+  (( ${#GPU_CURVE[@]} > 0 && ${#CPU_CURVE[@]} > 0 )) || die "$conf: GPU_CURVE and CPU_CURVE are required"
+fi
 
 # hwmonN changes between boots, so find chips by their name file
 H=""; K=""
@@ -59,6 +67,69 @@ for h in "$HWMON_ROOT"/hwmon*; do
   esac
 done
 [[ -n $H && -n $K ]] || die "hwmon not found ($CHIP=${H:-missing} $CPU_CHIP=${K:-missing})"
+
+# Switch mode, for boards whose driver offers no duty cycle (hp-wmi: pwm1_enable 0 = full speed, 2 = auto).
+# The fans run under the BIOS until the hottest GPU reaches SWITCH_ON, then at full speed until it is back at
+# SWITCH_OFF and SWITCH_HOLD seconds have passed. Fail-safe and CPU_PANIC mean full speed; exit hands back to auto.
+if [[ $MODE == switch ]]; then
+  [[ $SWITCH_HEADER =~ ^[0-9]+$ ]] || die "$conf: SWITCH_HEADER is not set"
+  (( SWITCH_OFF < SWITCH_ON )) || die "$conf: SWITCH_OFF ($SWITCH_OFF) must be below SWITCH_ON ($SWITCH_ON)"
+  E=$H/pwm${SWITCH_HEADER}_enable
+  [[ -e $E ]] || die "$H has no pwm${SWITCH_HEADER}_enable"
+  [[ -e $K/$CPU_TEMP ]] || die "$K has no $CPU_TEMP"
+  if (( check )); then
+    echo "fanctl: config $conf ok: switch mode, $CHIP at $H, $CPU_CHIP at $K; pwm${SWITCH_HEADER}_enable" \
+         "full at ${SWITCH_ON}C, auto at ${SWITCH_OFF}C"
+    exit 0
+  fi
+  sleeper=""
+  cleanup() {
+    trap - EXIT INT TERM
+    [[ -n $sleeper ]] && kill "$sleeper" 2>/dev/null
+    echo "$AUTO_ENABLE" > "$E"
+    exit 0
+  }
+  trap cleanup EXIT INT TERM
+  echo "fanctl: $conf: switch mode on $E, full at ${SWITCH_ON}C, auto at ${SWITCH_OFF}C, hold ${SWITCH_HOLD}s"
+  full=0; since=0; failsafe=0; n=0
+  while true; do
+    T=$(timeout 10 "$NVIDIA_SMI" --query-gpu=temperature.gpu --format=csv,noheader,nounits 2>/dev/null)
+    G=""
+    if (( $(grep -cE '^[0-9]+$' <<< "$T") == NGPU )); then G=$(sort -n <<< "$T" | tail -1); fi
+    C=0
+    raw=$(cat "$K/$CPU_TEMP" 2>/dev/null)
+    if [[ $raw =~ ^[0-9]+$ ]]; then C=$(( raw / 1000 )); fi
+    if [[ -n $G ]] && (( C > 0 )); then
+      if (( failsafe )); then echo "fanctl: sensors back (gpu ${G}C, cpu ${C}C), leaving fail-safe"; failsafe=0; fi
+      if (( G >= SWITCH_ON || C >= CPU_PANIC )); then
+        want=1
+      elif (( full && (G > SWITCH_OFF || SECONDS - since < SWITCH_HOLD) )); then
+        want=1
+      else
+        want=0
+      fi
+    else
+      if (( ! failsafe )); then
+        echo "fanctl: FAIL-SAFE: gpu temps '${T//$'\n'/ }' (want $NGPU), cpu ${C}C; fans to full speed" >&2
+        failsafe=1
+      fi
+      want=1
+    fi
+    if (( want != full )); then
+      (( want )) && since=$SECONDS
+      echo "fanctl: gpu ${G:-?}C cpu ${C}C: fans $( (( want )) && echo "to full speed" || echo "back to BIOS auto")"
+      full=$want
+    fi
+    [[ -e $E ]] || die "$E vanished (driver reloaded?); exiting so systemd restarts us"
+    v=$( (( full )) && echo "$SWITCH_FULL" || echo "$AUTO_ENABLE")
+    [[ $(cat "$E" 2>/dev/null) == "$v" ]] || echo "$v" > "$E"   # re-asserted if anything else changes it
+    if (( LOG_EVERY > 0 && ++n % LOG_EVERY == 0 )); then
+      echo "fanctl: gpu ${G:-?}C cpu ${C}C pwm${SWITCH_HEADER}_enable=$v"
+    fi
+    sleep "$INTERVAL" & sleeper=$!
+    wait "$sleeper"
+  done
+fi
 for f in "${FX[@]}"; do [[ $f =~ ^[0-9]+:[0-9]+$ ]] || die "$conf: FIXED entry '$f' is not HEADER:PWM"; done
 for p in "${CONTROLLED[@]}" "${BH[@]}" "${FX[@]%%:*}"; do
   [[ -e $H/pwm$p && -e $H/pwm${p}_enable ]] || die "$H has no pwm$p"

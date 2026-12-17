@@ -137,3 +137,130 @@ def test_check_refuses_incomplete_config_and_missing_headers(rig):
     r = subprocess.run(["bash", str(FAN / "fanctl.sh"), "--check", str(rig.conf)], env=rig.env, capture_output=True,
                        text=True)
     assert r.returncode == 0 and rig.enable(3) == 5  # --check touches nothing
+
+
+AGENT_PC = (FAN / "hosts" / "agent-pc.conf").read_text()
+
+
+@pytest.fixture
+def hp(tmp_path):
+    """agent-pc: hp-wmi offers only pwm1_enable (2 = BIOS auto, 0 = full speed), CPU on coretemp."""
+    hw = tmp_path / "hw"
+    (hw / "hwmon1").mkdir(parents=True)
+    (hw / "hwmon2").mkdir()
+    (hw / "hwmon1" / "name").write_text("hp\n")
+    (hw / "hwmon1" / "pwm1_enable").write_text("2\n")
+    (hw / "hwmon2" / "name").write_text("coretemp\n")
+    (hw / "hwmon2" / "temp1_input").write_text("45000\n")
+    temps = tmp_path / "gpu_temps"
+    temps.write_text("59\n")
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text(f"#!/bin/bash\ncat {temps}\n")
+    smi.chmod(0o755)
+    conf = tmp_path / "agent-pc.conf"
+    conf.write_text(AGENT_PC + "\nINTERVAL=0.1\nSWITCH_HOLD=0\n")
+
+    class Hp:
+        def __init__(self):
+            self.tmp, self.conf, self.temps, self.smi = tmp_path, conf, temps, smi
+            self.env = {**os.environ, "HWMON_ROOT": str(hw), "NVIDIA_SMI": str(smi)}
+            self.proc = None
+
+        def enable(self):
+            return int((hw / "hwmon1" / "pwm1_enable").read_text())
+
+        def set_enable(self, v):
+            (hw / "hwmon1" / "pwm1_enable").write_text(f"{v}\n")
+
+        def cpu(self, c):
+            (hw / "hwmon2" / "temp1_input").write_text(f"{c * 1000}\n")
+
+        def start(self):
+            self.proc = subprocess.Popen(["bash", str(FAN / "fanctl.sh"), str(self.conf)], env=self.env,
+                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def stop(self):
+            self.proc.send_signal(signal.SIGTERM)
+            return self.proc.communicate(timeout=5)
+
+    h = Hp()
+    yield h
+    if h.proc and h.proc.poll() is None:
+        h.proc.kill()
+
+
+def until(cond, timeout=5):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_switch_mode_full_when_hot_auto_after_hysteresis(hp):
+    hp.start()
+    time.sleep(0.4)
+    assert hp.enable() == 2  # 59C: left to the BIOS
+    hp.temps.write_text("70\n")
+    assert until(lambda: hp.enable() == 0)
+    hp.temps.write_text("65\n")  # between OFF (62) and ON (70): stays at full speed
+    time.sleep(0.4)
+    assert hp.enable() == 0
+    hp.temps.write_text("62\n")
+    assert until(lambda: hp.enable() == 2)
+    out, err = hp.stop()
+    assert hp.proc.returncode == 0 and err == ""
+    assert "to full speed" in out and "back to BIOS auto" in out
+
+
+def test_switch_mode_holds_full_speed(hp):
+    hp.conf.write_text(AGENT_PC + "\nINTERVAL=0.1\nSWITCH_HOLD=2\n")
+    hp.temps.write_text("75\n")
+    hp.start()
+    assert until(lambda: hp.enable() == 0)
+    hp.temps.write_text("50\n")
+    time.sleep(0.8)
+    assert hp.enable() == 0  # still inside the hold
+    assert until(lambda: hp.enable() == 2, timeout=4)
+
+
+def test_switch_mode_cpu_panic_and_reassert(hp):
+    hp.start()
+    time.sleep(0.3)
+    hp.cpu(90)
+    assert until(lambda: hp.enable() == 0)
+    hp.set_enable(2)  # something else (the BIOS, a person) flips it back
+    assert until(lambda: hp.enable() == 0)
+    hp.cpu(45)
+    assert until(lambda: hp.enable() == 2)
+
+
+@pytest.mark.parametrize("failure", ["missing_gpu", "smi_fails", "cpu_unreadable"])
+def test_switch_mode_failsafe_is_full_speed_and_exit_hands_back_to_auto(hp, failure):
+    hp.start()
+    time.sleep(0.3)
+    assert hp.enable() == 2
+    if failure == "missing_gpu":
+        hp.temps.write_text("\n")
+    elif failure == "smi_fails":
+        hp.smi.write_text("#!/bin/bash\nexit 1\n")
+    else:
+        (hp.tmp / "hw" / "hwmon2" / "temp1_input").unlink()
+    assert until(lambda: hp.enable() == 0, timeout=1)
+    _, err = hp.stop()
+    assert "FAIL-SAFE" in err and hp.enable() == 2
+
+
+def test_switch_mode_check(hp):
+    r = subprocess.run(["bash", str(FAN / "fanctl.sh"), "--check", str(hp.conf)], env=hp.env, capture_output=True,
+                       text=True)
+    assert r.returncode == 0 and "switch mode" in r.stdout and hp.enable() == 2
+    hp.conf.write_text(AGENT_PC.replace("SWITCH_OFF=62", "SWITCH_OFF=75"))
+    r = subprocess.run(["bash", str(FAN / "fanctl.sh"), "--check", str(hp.conf)], env=hp.env, capture_output=True,
+                       text=True)
+    assert r.returncode != 0 and "must be below" in r.stderr
+    hp.conf.write_text(AGENT_PC.replace("SWITCH_HEADER=1", "SWITCH_HEADER=2"))
+    r = subprocess.run(["bash", str(FAN / "fanctl.sh"), "--check", str(hp.conf)], env=hp.env, capture_output=True,
+                       text=True)
+    assert r.returncode != 0 and "no pwm2_enable" in r.stderr
