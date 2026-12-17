@@ -91,6 +91,18 @@ to `identify-<host>-<time>.log`. Keep the GPUs idle. If any GPU goes above `MAX_
 once. Where you can, confirm a GPU header under light load: if slowing it doesn't change the GPU temperature, it
 isn't a GPU fan.
 
+## agent-pc (192.168.1.214, Tesla P4): switch mode
+
+HP ProDesk 600 G1 SFF. Its `hp_wmi` driver (hwmon `hp`) has no duty cycle and no RPM sensor, only `pwm1_enable`:
+`2` = BIOS auto, `0` = every fan at full speed. `MODE=switch` in `hosts/agent-pc.conf` uses exactly that:
+
+- BIOS auto while the P4 is cool; **full speed at `SWITCH_ON` (70°C)**, 21°C below the P4's 91°C slowdown.
+- Back to auto only at `SWITCH_OFF` (62°C) **and** after `SWITCH_HOLD` (60 s) at full speed, so the fans don't hunt.
+- `CPU_PANIC` (90°C package), a fail-safe (missing GPU or CPU temperature) also mean full speed.
+- If anything else changes `pwm1_enable`, the next interval puts it back. On exit it goes back to BIOS auto.
+
+`sudo fan-control/install.sh hosts/agent-pc.conf` (the hostname is agent-pc, so the default works too).
+
 ## ai2-pc (192.168.1.210, Tesla P40): TODO
 
 `hosts/ai2-pc.conf` is a stub, and fanctl refuses to start while `GPU_HEADERS` is empty. The board (Gigabyte B550M
