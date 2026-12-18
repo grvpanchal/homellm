@@ -61,8 +61,8 @@ down below 25% (620–660 rpm).
   controlled header goes to 255 on that same interval. A line starting `FAIL-SAFE` goes to the journal, and another
   line when the sensors come back.
 - nvidia-smi runs under `timeout 10`, so a driver hang can't freeze the loop.
-- On exit or SIGTERM: controlled headers go to 255, then to BIOS auto. The trap is cleared first so cleanup runs
-  exactly once (a second pass fails with EBUSY).
+- On exit or SIGTERM: controlled headers go to 255, then to `AUTO_ENABLE` (BIOS auto; harness-pc stays at 255).
+  The trap is cleared first so cleanup runs exactly once (a second pass fails with EBUSY).
 - If the chip disappears (driver reloaded), the script exits and systemd restarts it in 5 s. hwmon devices are always
   found by their `name` file, because the hwmonN number changes between boots.
 
@@ -127,8 +127,9 @@ unproven. The BIOS gives pwm1/pwm2 a CPU-fan profile and pwm3/pwm4/pwm6 a chassi
   there. Mixed headers never run below the GPU curve.
 - **CPU curve** `70:128 80:170 86:215 90:255` on the 15 s average. `CPU_PANIC` only acts on `CPU_HEADERS` and there
   are none, so the curve itself reaches 255 at 90°C.
-- fanctl needs at least one GPU header. pwm6 is it because its chassis profile rules it out as the CPU cooler; as a
-  mixed header it would only add the CPU curve.
+- fanctl needs at least one GPU header. pwm6 is it because its chassis profile makes it the least likely CPU cooler;
+  as a mixed header it would only add the CPU curve. If it does turn out to be the CPU cooler, the worst case is a
+  7600X throttling at 95°C under heavy CPU load.
 - Mixed headers slow down 1 unit per 3 s like GPU headers. They start at 255, so the first ~6 minutes are loud.
 - `NGPU=4`: a card off the bus means fail-safe, every controlled header at 255.
 - `AUTO_ENABLE=0`: stopping the service leaves the controlled headers at full speed (nct6775 "off", manual at 255)
@@ -143,6 +144,8 @@ sudo systemctl disable gpufans    # not --now: its ExecStop would put every head
 ```
 
 fanctl sets `pwmN_enable` only at start, so a `gpufans auto` after that would silently take the fans away from it.
+The probe only showed that fan4 stops at 30%, not that it turns at 50%: once the fans settle (~6 minutes), check
+`grep . /sys/class/hwmon/hwmon*/fan4_input` reads above 0, and raise `MIXED_MIN` if not.
 **Roll back:** `sudo systemctl disable --now gpu-fan-curve && sudo systemctl enable --now gpufans`.
 
 ## ai2-pc (192.168.1.210, Tesla P40): TODO
