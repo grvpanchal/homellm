@@ -264,3 +264,65 @@ def test_switch_mode_check(hp):
     r = subprocess.run(["bash", str(FAN / "fanctl.sh"), "--check", str(hp.conf)], env=hp.env, capture_output=True,
                        text=True)
     assert r.returncode != 0 and "no pwm2_enable" in r.stderr
+
+
+HARNESS_PC = (FAN / "hosts" / "harness-pc.conf").read_text()
+
+
+def test_harness_pc_never_below_half_full_by_68c_and_full_on_exit(tmp_path):
+    """harness-pc: nct6799 without pwm5, four P100s that fell off the bus at 80-84C."""
+    hw = tmp_path / "hw"
+    nct, k10 = hw / "hwmon2", hw / "hwmon3"
+    nct.mkdir(parents=True)
+    k10.mkdir()
+    (nct / "name").write_text("nct6799\n")
+    for p in (1, 2, 3, 4, 6, 7):
+        (nct / f"pwm{p}").write_text("255\n")
+        (nct / f"pwm{p}_enable").write_text("0\n")  # what gpufans leaves: manual at 255 reads back as 0
+    (k10 / "name").write_text("k10temp\n")
+    (k10 / "temp1_input").write_text("45000\n")
+    temps = tmp_path / "gpu_temps"
+    temps.write_text("37\n40\n39\n38\n")
+    smi = tmp_path / "nvidia-smi"
+    smi.write_text(f"#!/bin/bash\ncat {temps}\n")
+    smi.chmod(0o755)
+    conf = tmp_path / "harness-pc.conf"
+    conf.write_text(HARNESS_PC + "\nINTERVAL=0.1\n")
+    env = {**os.environ, "HWMON_ROOT": str(hw), "NVIDIA_SMI": str(smi)}
+
+    def read(name):  # fanctl's `echo >` truncates first, so a read can land between the truncate and the write
+        while not (s := (nct / name).read_text().strip()):
+            time.sleep(0.005)
+        return int(s)
+
+    def pwm(p):
+        return read(f"pwm{p}")
+
+    def enable(p):
+        return read(f"pwm{p}_enable")
+
+    r = subprocess.run(["bash", str(FAN / "fanctl.sh"), "--check", str(conf)], env=env, capture_output=True, text=True)
+    assert r.returncode == 0 and "gpu=[6] cpu=[] mixed=[1 2 4]" in r.stdout
+    proc = subprocess.Popen(["bash", str(FAN / "fanctl.sh"), str(conf)], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    try:
+        assert until(lambda: pwm(6) == 128)  # 40C: the GPU header goes straight to its 50% floor, no lower
+        assert all(enable(p) == 1 and pwm(p) == 255 for p in (3, 7))  # fixed at full speed
+        assert all(128 <= pwm(p) <= 255 and enable(p) == 1 for p in (1, 2, 4))  # mixed start at 255
+        temps.write_text("37\n40\n39\n")  # a card fell off the bus
+        assert until(lambda: pwm(6) == 255, timeout=1)
+        temps.write_text("37\n40\n39\n38\n")
+        assert until(lambda: pwm(6) < 255)
+        temps.write_text("37\n40\n68\n38\n")  # one card at 68C: every controlled header at full speed
+        assert until(lambda: all(pwm(p) == 255 for p in (1, 2, 4, 6)), timeout=1)
+        temps.write_text("37\n40\n39\n38\n")
+        assert until(lambda: pwm(6) < 255)  # slowing down again when the service is stopped
+        proc.send_signal(signal.SIGTERM)
+        _, err = proc.communicate(timeout=5)
+        assert proc.returncode == 0 and "FAIL-SAFE" in err
+        # AUTO_ENABLE=0: exit leaves every header at full speed rather than on the BIOS curves
+        assert all(pwm(p) == 255 and enable(p) == 0 for p in (1, 2, 4, 6))
+        assert all(enable(p) == 1 and pwm(p) == 255 for p in (3, 7))
+    finally:
+        if proc.poll() is None:
+            proc.kill()
