@@ -1,6 +1,6 @@
 """The voice model's own server, started by homellm voice mode (voice.py) with the python of the environment
-Chatterbox is installed in (its torch is not homellm's), so it imports nothing of homellm. It listens on 127.0.0.1 only; the node
-forwards to it.
+Chatterbox is installed in (its torch is not homellm's), so it imports nothing of homellm. It listens on 127.0.0.1
+only; the node forwards to it.
 
     python voice_server.py --port 1239 --voices /home/gaurav/voice/voices --device cuda --threads 2
 
