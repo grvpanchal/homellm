@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import collections
 import itertools
 import logging
@@ -18,7 +19,8 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any
 
-from fastapi import Body, Depends, FastAPI, Header, HTTPException
+from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from zeroconf import IPVersion, ServiceInfo
 from zeroconf.asyncio import AsyncZeroconf
@@ -40,6 +42,8 @@ from ..common import (
 )
 from .backends import Backend, BackendError, build_backends
 from .images import UNIT as IMAGE_UNIT, ImageError, ImageServer
+from .video import VideoError, VideoRenderer
+from .voice import UNIT as VOICE_UNIT, VoiceError, VoiceServer
 
 log = logging.getLogger("homellm.node")
 
@@ -82,12 +86,25 @@ class Node:
         self.engine_busy = threading.Lock()
         for note in migration:
             self.event("info", f"config upgrade: {note}")
+        # a media-only node's GPU is for pictures, voices and video, never a language model (node.yaml media_only: true):
+        # 2026-11-28..30 the P40 hung or got Gemma OOM-killed each time a media model loaded beside Gemma 26B
+        self.media_only = bool(self.cfg.get("media_only"))
         # image mode: the GPU draws pictures on demand, the active profile's engine stopped meanwhile (images.py)
         self.image_mode = False
         self.images: ImageServer | None = None
         if self.cfg.get("images"):
             subprocess.run(["systemctl", "--user", "stop", IMAGE_UNIT], capture_output=True, timeout=60)
             self.images = ImageServer(self.cfg["images"], self.release_gpu, self.restore_gpu, self.event)
+        # voice mode: lines in a voice cloned from a person's own recording (voice.py); on a media-only node, or beside
+        # a language model only where node.yaml says the card holds both (voice.beside_language_model: true)
+        self.voice: VoiceServer | None = None
+        if self.cfg.get("voice"):
+            subprocess.run(["systemctl", "--user", "stop", VOICE_UNIT], capture_output=True, timeout=60)
+            self.voice = VoiceServer(self.cfg["voice"], self.event)
+        # video mode: HyperFrames projects rendered to video, one at a time (video.py)
+        self.video: VideoRenderer | None = None
+        if self.cfg.get("video"):
+            self.video = VideoRenderer(self.cfg["video"], self.event)
 
     def release_gpu(self) -> None:
         """Stop every engine and keep the watchdog from loading one until ``restore_gpu``."""
@@ -103,7 +120,7 @@ class Node:
             was = self.image_mode
             self.image_mode = False
             if was:
-                self.state = "loading"
+                self.state = "media" if self.media_only else "loading"
         self.wake.set()
 
     # ---- profiles -------------------------------------------------------------------------------------------
@@ -147,6 +164,9 @@ class Node:
     def set_active(self, profile: str | None) -> None:
         if profile is not None and profile not in self.profiles():
             raise HTTPException(404, f"unknown profile {profile}")
+        if profile is not None and self.media_only:
+            raise HTTPException(409, "this node is media-only (node.yaml media_only): its GPU holds the image, voice and "
+                                     "video models, not a language model")
         with self.lock:
             self.active = profile
             self.stop_requested = profile is None
@@ -172,6 +192,13 @@ class Node:
     def tick(self) -> None:
         self.check_oom()
         self.check_memory()
+        if self.media_only:   # no language model here, whatever is in node-state.yaml or left running
+            for b in self.backends.values():
+                if b.available() and self._backend_busy(b):
+                    self.event("alert", f"media-only node: stopping the {b.name} engine")
+                    b.stop()
+            self.state = "media"
+            return
         with self.lock:
             if self.image_mode:   # the image model holds the GPU; the profile loads again when it is done
                 self.state = "image"
@@ -324,6 +351,10 @@ class Node:
             "engine_flavor": engine.detect_flavor_cached(),
             "profiles": profiles,
             "memory": memory_stats(), "gpus": gpu_stats(),
+            "media_only": self.media_only,
+            "media": {"images": None if self.images is None else {"up": self.images.active, "resident": self.images.resident},
+                      "voice": None if self.voice is None else {"up": self.voice.active},
+                      "video": None if self.video is None else self.video.status()},
             "events": list(self.events)[-30:],
             "jobs": {k: {kk: vv for kk, vv in v.items() if kk != "cancel"} for k, v in list(self.jobs.items())},
         }
@@ -479,6 +510,79 @@ def create_app(token: str) -> FastAPI:
             return node.images.generate(body)
         except ImageError as e:
             raise HTTPException(503, str(e))
+
+    def _voice(authorization: str | None) -> VoiceServer:
+        if node.voice is None:
+            raise HTTPException(404, "voice mode is not configured on this node (node.yaml voice:)")
+        key = node.voice.cfg.get("key")
+        if key and authorization != f"Bearer {key}":
+            raise HTTPException(401, "a key is required")
+        if not node.media_only and not node.voice.cfg.get("beside_language_model") and node.active:
+            raise HTTPException(409, "voice mode runs on a media-only node: a voice model loading beside the language "
+                                     "model hung the P40 (2026-11-30); set voice.beside_language_model where the card "
+                                     "holds both")
+        return node.voice
+
+    @app.post("/v1/audio/speech")
+    def speech(body: dict = Body(...), authorization: str | None = Header(None)):
+        """OpenAI-shaped text to speech (model, input, voice; a WAV back) in a voice cloned from a person's own
+        recording (voice mode, voice.py). Open on the LAN like the engine's own port, unless node.yaml sets voice.key."""
+        try:
+            wav, sha = _voice(authorization).speak(body)
+        except VoiceError as e:
+            raise HTTPException(e.status, str(e))
+        return Response(content=wav, media_type="audio/wav", headers={"X-Voice-Sha256": sha})
+
+    @app.get("/v1/audio/voices")
+    def voices(authorization: str | None = Header(None)):
+        """The voices this node speaks in: each name and its recording's hash, never the recording."""
+        return {"voices": _voice(authorization).voices()}
+
+    def _video(authorization: str | None) -> VideoRenderer:
+        if node.video is None:
+            raise HTTPException(404, "video mode is not configured on this node (node.yaml video:)")
+        key = node.video.cfg.get("key")
+        if key and authorization != f"Bearer {key}":
+            raise HTTPException(401, "a key is required")
+        return node.video
+
+    @app.post("/v1/video/renders", status_code=202)
+    async def video_render(request: Request, authorization: str | None = Header(None)):
+        """A HyperFrames project (the folder as a .tar.gz body) rendered to video on this node (video mode, video.py);
+        query: quality, fps, format, resolution, gpu. Open on the LAN like the engine's own port, unless node.yaml
+        sets video.key."""
+        video = _video(authorization)
+        data = await request.body()
+        try:
+            return await asyncio.to_thread(video.submit, data, dict(request.query_params))
+        except VideoError as e:
+            raise HTTPException(e.status, str(e))
+
+    @app.get("/v1/video/renders")
+    def video_renders(authorization: str | None = Header(None)):
+        return {"renders": _video(authorization).listing()}
+
+    @app.get("/v1/video/renders/{job_id}")
+    def video_render_status(job_id: str, authorization: str | None = Header(None)):
+        try:
+            return _video(authorization).public(_video(authorization).get(job_id))
+        except VideoError as e:
+            raise HTTPException(e.status, str(e))
+
+    @app.get("/v1/video/renders/{job_id}/file")
+    def video_render_file(job_id: str, authorization: str | None = Header(None)):
+        try:
+            path = _video(authorization).file(job_id)
+        except VideoError as e:
+            raise HTTPException(e.status, str(e))
+        return FileResponse(path, filename=f"{job_id}{path.suffix}")
+
+    @app.delete("/v1/video/renders/{job_id}")
+    def video_render_cancel(job_id: str, authorization: str | None = Header(None)):
+        try:
+            return _video(authorization).cancel(job_id)
+        except VideoError as e:
+            raise HTTPException(e.status, str(e))
 
     @app.get("/logs", dependencies=[auth])
     def logs(lines: int = 100):

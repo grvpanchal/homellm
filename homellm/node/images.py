@@ -17,6 +17,11 @@ and FLUX.2 Klein (12 GB) at once, and running both got the language model OOM-ki
       idle_seconds: 180
       memory_max: 9G
       args: [--offload-to-cpu]
+
+On a media-only node (node.yaml ``media_only: true``) no language model shares the card, so the image model can stay:
+``idle_seconds: 0`` starts it with the node, keeps it up, and starts it again if it dies (at most every
+``retry_seconds``, 600 by default). The whole card is then the image model's: ``args: []`` drops --offload-to-cpu and
+keeps the box's memory for the video renders.
 """
 
 from __future__ import annotations
@@ -50,6 +55,9 @@ class ImageServer:
         self.active = False
         self.last_used = 0.0
         self.idle = int(cfg.get("idle_seconds", 180))
+        self.resident = self.idle <= 0   # 0: the image model stays up (a media-only node)
+        self.retry = int(cfg.get("retry_seconds", 600))
+        self.last_try = 0.0
         threading.Thread(target=self._idle_loop, daemon=True, name="image-idle").start()
 
     # ---- configuration ----------------------------------------------------------------------------------------
@@ -139,8 +147,28 @@ class ImageServer:
                 self.last_used = time.time()
             return out
 
+    def keep_up(self) -> None:
+        """A resident image model is up, or started now; a start that failed is not tried again for ``retry`` seconds."""
+        if not self.resident or self.lock.locked() or time.time() - self.last_try < self.retry:
+            return
+        with self.lock:
+            if self._unit_active() and self._ready():
+                self.active = True
+                return
+            self.last_try = time.time()
+            try:
+                self._start()
+            except ImageError as e:
+                self.event("alert", f"image mode: the resident image model is down: {e}")
+
     def _idle_loop(self) -> None:
+        if self.resident:
+            time.sleep(5)    # let the node finish starting
         while True:
+            if self.resident:
+                self.keep_up()
+                time.sleep(60)
+                continue
             time.sleep(15)
             if self.active and not self.lock.locked() and time.time() - self.last_used > self.idle:
                 with self.lock:
