@@ -25,7 +25,7 @@ header is refused before anything changes. Then it installs the script, the conf
 `/etc/modules-load.d/fanctl.conf`, and enables and restarts the service. Re-run it after editing a config.
 
 **Roll back:** `sudo systemctl disable --now gpu-fan-curve`. Stopping the service sets every controlled header to
-255 and then hands it back to the BIOS (`pwmN_enable=5` on nct6775).
+255 and then hands it back to the BIOS (`AUTO_ENABLE`: `pwmN_enable=5` on nct6775; harness-pc keeps them at 255).
 
 ## ui-pc (192.168.1.212)
 
@@ -61,8 +61,8 @@ down below 25% (620–660 rpm).
   controlled header goes to 255 on that same interval. A line starting `FAIL-SAFE` goes to the journal, and another
   line when the sensors come back.
 - nvidia-smi runs under `timeout 10`, so a driver hang can't freeze the loop.
-- On exit or SIGTERM: controlled headers go to 255, then to BIOS auto. The trap is cleared first so cleanup runs
-  exactly once (a second pass fails with EBUSY).
+- On exit or SIGTERM: controlled headers go to 255, then to `AUTO_ENABLE` (BIOS auto; harness-pc stays at 255).
+  The trap is cleared first so cleanup runs exactly once (a second pass fails with EBUSY).
 - If the chip disappears (driver reloaded), the script exits and systemd restarts it in 5 s. hwmon devices are always
   found by their `name` file, because the hwmonN number changes between boots.
 
@@ -91,6 +91,63 @@ to `identify-<host>-<time>.log`. Keep the GPUs idle. If any GPU goes above `MAX_
 once. Where you can, confirm a GPU header under light load: if slowing it doesn't change the GPU temperature, it
 isn't a GPU fan.
 
+## agent-pc (192.168.1.214, Tesla P4): switch mode
+
+HP ProDesk 600 G1 SFF. Its `hp_wmi` driver (hwmon `hp`) has no duty cycle and no RPM sensor, only `pwm1_enable`:
+`2` = BIOS auto, `0` = every fan at full speed. `MODE=switch` in `hosts/agent-pc.conf` uses exactly that:
+
+- BIOS auto while the P4 is cool; **full speed at `SWITCH_ON` (70°C)**, 21°C below the P4's 91°C slowdown.
+- Back to auto only at `SWITCH_OFF` (62°C) **and** after `SWITCH_HOLD` (60 s) at full speed, so the fans don't hunt.
+- `CPU_PANIC` (90°C package), a fail-safe (missing GPU or CPU temperature) also mean full speed.
+- If anything else changes `pwm1_enable`, the next interval puts it back. On exit it goes back to BIOS auto.
+
+`sudo fan-control/install.sh hosts/agent-pc.conf` (the hostname is agent-pc, so the default works too).
+
+## harness-pc (192.168.1.196, 4x Tesla P100)
+
+ASUS B650E MAX GAMING WIFI with a Nuvoton NCT6799D (driver `nct6775`, hwmon `nct6799`), Ryzen 5 7600X (`k10temp`,
+temp1 = Tctl, max 95°C) and 4x Tesla P100 16GB (slow down at 82°C, shut off at 85°C). The cards have no fans of
+their own: 01:00.0 sits on a riser above the stack where no fan reaches it, and 07:00.0 is in the x1 chipset slot.
+Cards fell off the bus at 80–84°C, so `hosts/harness-pc.conf` is aggressive.
+
+Header map from `probe.sh` on 2026-12-17, RPM at 100% → 30%. The GPUs were idle, so which headers cool them is
+unproven. The BIOS gives pwm1/pwm2 a CPU-fan profile and pwm3/pwm4/pwm6 a chassis profile.
+
+| Header | Drives | GPU cooling | Control |
+|---|---|---|---|
+| pwm1 | fan1, 2537 → 1323 rpm; the CPU cooler or the bottom intakes | unproven, idle probe | the higher of the GPU and CPU curves |
+| pwm2 | fan2, 1807 → 862 rpm; probably the bottom 140 mm intakes under the GPUs | unproven, idle probe | the higher of the GPU and CPU curves |
+| pwm4 | fan4, 1591 → 0 rpm: **stops at 30%** | unproven, idle probe | the higher of the GPU and CPU curves |
+| pwm6 | fan6, 1580 → 384 rpm | unproven, idle probe | GPU curve |
+| pwm3, pwm7 | no RPM moved: nothing there, or a fan without a tach | unknown | fixed at manual 255 |
+| pwm5 | no control (fan5 reads 0) | – | – |
+
+- **GPU curve** `40:128 50:170 60:215 68:255`: every fan at full speed by 68°C, 14°C below the slowdown.
+- **Nothing that might cool the cards goes below 50%**: `GPU_MIN` and `MIXED_MIN` are 128, and the GPU curve starts
+  there. Mixed headers never run below the GPU curve.
+- **CPU curve** `70:128 80:170 86:215 90:255` on the 15 s average. `CPU_PANIC` only acts on `CPU_HEADERS` and there
+  are none, so the curve itself reaches 255 at 90°C.
+- fanctl needs at least one GPU header. pwm6 is it because its chassis profile makes it the least likely CPU cooler;
+  as a mixed header it would only add the CPU curve. If it does turn out to be the CPU cooler, the worst case is a
+  7600X throttling at 95°C under heavy CPU load.
+- Mixed headers slow down 1 unit per 3 s like GPU headers. They start at 255, so the first ~6 minutes are loud.
+- `NGPU=4`: a card off the bus means fail-safe, every controlled header at 255.
+- `AUTO_ENABLE=0`: stopping the service leaves the controlled headers at full speed (nct6775 "off", manual at 255)
+  instead of handing them to the BIOS curves that let the cards overheat. `pwmN_enable` reads `0` for any header in
+  manual mode at 255, which is what `gpufans` leaves behind; curve mode never reads it back.
+
+It replaces `gpufans.service`, which sets every header to manual 255 at boot:
+
+```bash
+sudo ~/fan-control/install.sh ~/fan-control/hosts/harness-pc.conf
+sudo systemctl disable gpufans    # not --now: its ExecStop would put every header on BIOS auto under fanctl
+```
+
+fanctl sets `pwmN_enable` only at start, so a `gpufans auto` after that would silently take the fans away from it.
+The probe only showed that fan4 stops at 30%, not that it turns at 50%: once the fans settle (~6 minutes), check
+`grep . /sys/class/hwmon/hwmon*/fan4_input` reads above 0, and raise `MIXED_MIN` if not.
+**Roll back:** `sudo systemctl disable --now gpu-fan-curve && sudo systemctl enable --now gpufans`.
+
 ## ai2-pc (192.168.1.210, Tesla P40): TODO
 
 `hosts/ai2-pc.conf` is a stub, and fanctl refuses to start while `GPU_HEADERS` is empty. The board (Gigabyte B550M
@@ -101,5 +158,6 @@ driver. Once the driver loads, find the headers with `identify.sh` and fill in t
 ## Tests
 
 `tests/test_fanctl.py` runs the script against a fake hwmon tree and a fake nvidia-smi. It covers the start
-behaviour, ramping, every fail-safe, CPU panic and averaging, SIGTERM cleanup and `--check`. CI also runs
+behaviour, ramping, every fail-safe, CPU panic and averaging, SIGTERM cleanup and `--check`, plus the harness-pc
+config's floor, 68°C full speed and full-speed exit. CI also runs
 `shellcheck` and `bash -n`.
