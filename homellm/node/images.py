@@ -34,8 +34,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 UNIT = "homellm-image"
 
@@ -140,15 +141,16 @@ class ImageServer:
                 with urllib.request.urlopen(req, timeout=900) as r:  # noqa: S310 - the local sd-server
                     out = json.loads(r.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
-                raise ImageError(f"the image server answered HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}")
+                said = e.read().decode("utf-8", "replace")[:300]
+                raise ImageError(f"the image server answered HTTP {e.code}: {said}") from e
             except (urllib.error.URLError, OSError, TimeoutError) as e:
-                raise ImageError(f"the image server failed: {e}")
+                raise ImageError(f"the image server failed: {e}") from e
             finally:
                 self.last_used = time.time()
             return out
 
     def keep_up(self) -> None:
-        """A resident image model is up, or started now; a start that failed is not tried again for ``retry`` seconds."""
+        """A resident image model is up, or started now; a start that failed waits ``retry`` seconds."""
         if not self.resident or self.lock.locked() or time.time() - self.last_try < self.retry:
             return
         with self.lock:

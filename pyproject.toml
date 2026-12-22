@@ -36,3 +36,7 @@ line-length = 120
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI declares request parts as defaults: Body(...), Header(None), Depends(...)
+extend-immutable-calls = ["fastapi.Body", "fastapi.Header", "fastapi.Depends", "fastapi.Query"]

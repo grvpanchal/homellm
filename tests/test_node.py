@@ -123,7 +123,8 @@ def test_controller_keeps_gpu_history_and_skips_display_gpus(tmp_path, monkeypat
     monkeypatch.setattr(ctl_app, "NODES_PATH", tmp_path / "nodes.yaml")
     ctl = ctl_app.Controller("tok", "key")
     st = {"name": "n1", "ip": "10.0.0.5", "active": "m",
-          "gpus": [{"index": 0, "name": "P4", "vram_used_mb": 4000, "vram_total_mb": 7680, "util_pct": 40, "temp_c": 61},
+          "gpus": [{"index": 0, "name": "P4", "vram_used_mb": 4000, "vram_total_mb": 7680, "util_pct": 40,
+                    "temp_c": 61},
                    {"index": 1, "name": "AMD GPU", "vram_used_mb": 200, "vram_total_mb": 512, "util_pct": 0,
                     "temp_c": None},
                    {"index": 2, "vendor": "amd", "name": "AMD GPU", "vram_used_mb": 500, "vram_total_mb": 2048,
@@ -138,6 +139,7 @@ def test_controller_keeps_gpu_history_and_skips_display_gpus(tmp_path, monkeypat
 
 def test_gpu_page_and_api_are_open_but_admin_api_is_not(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
+
     from homellm.controller import app as ctl_app
     monkeypatch.setattr(ctl_app, "CONFIG_PATH", tmp_path / "controller.yaml")
     monkeypatch.setattr(ctl_app, "NODES_PATH", tmp_path / "nodes.yaml")
@@ -249,7 +251,9 @@ def test_resident_image_model_stays_up_and_is_tried_again_after_a_pause(tmp_path
 def test_video_routes_are_off_without_config_and_render_with_it(agent, tmp_path, monkeypatch):
     import io
     import tarfile
+
     from fastapi.testclient import TestClient
+
     from homellm.node import video
     assert TestClient(agent.create_app("secret")).post("/v1/video/renders", content=b"x").status_code == 404
     hf = tmp_path / "hyperframes"

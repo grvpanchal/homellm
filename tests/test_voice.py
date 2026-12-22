@@ -81,7 +81,8 @@ def test_the_voice_server_speaks_with_the_recording_read_once(tmp_path):
 
     (tmp_path / "ceo.wav").write_bytes(b"RIFF")
     model = Model()
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), voice_server.handler(voice_server.Speaker(model, tmp_path), {"device": "cpu"}))
+    speaker = voice_server.Speaker(model, tmp_path)
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), voice_server.handler(speaker, {"device": "cpu"}))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     url = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:

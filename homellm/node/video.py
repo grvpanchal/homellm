@@ -2,10 +2,12 @@
 
 A node with a ``video:`` section in node.yaml answers, on its own port:
 
-    POST   /v1/video/renders              the project as a .tar.gz body (index.html at its root, or in its one top folder);
+    POST   /v1/video/renders              the project as a .tar.gz body (index.html at its root, or in its one
+                                          top folder);
                                           query: quality, fps, format, resolution, gpu; 202 {"id", "state": "queued"}
     GET    /v1/video/renders              the renders this node knows, newest first
-    GET    /v1/video/renders/{id}         {"id", "state": queued | rendering | done | failed, "error", "seconds", "bytes"}
+    GET    /v1/video/renders/{id}         {"id", "state": queued | rendering | done | failed, "error", "seconds",
+                                          "bytes"}
     GET    /v1/video/renders/{id}/file    the rendered file
     DELETE /v1/video/renders/{id}         a queued render is dropped, a running one stopped
 
@@ -17,7 +19,7 @@ nothing of the node's but its own folder. Renders wait in line: two at once star
 
     video:
       hyperframes: /home/gaurav/.local/opt/hyperframes/bin/hyperframes
-      path: [/home/gaurav/.local/opt/node22/bin, /home/gaurav/.local/opt/ffmpeg/bin]   # Node 22.19+ and FFmpeg, first on PATH
+      path: [/home/gaurav/.local/opt/node22/bin, /home/gaurav/.local/opt/ffmpeg/bin]   # Node 22.19+, FFmpeg
       work_dir: /home/gaurav/video/renders
       workers: 2               # Chrome processes per render, ~256 MB each
       gpu: true                # NVENC for MP4 unless a request says gpu=false
@@ -39,8 +41,9 @@ import tarfile
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Optional
+from typing import Any
 
 UNIT = "homellm-video"
 QUALITIES = ("draft", "looks", "delivery", "standard", "high")
@@ -63,7 +66,7 @@ def unpack(data: bytes, dest: Path, limit: int) -> Path:
     try:
         tar = tarfile.open(fileobj=io.BytesIO(data), mode="r:*")
     except (tarfile.TarError, OSError) as e:
-        raise VideoError(f"the body is not a tar archive: {e}", 400)
+        raise VideoError(f"the body is not a tar archive: {e}", 400) from e
     with tar:
         total = 0
         members = tar.getmembers()
@@ -96,7 +99,7 @@ class VideoRenderer:
         self.lock = threading.Lock()
         self.jobs: dict[str, dict[str, Any]] = {}
         self.line: queue.Queue[str] = queue.Queue()
-        self.running: Optional[str] = None
+        self.running: str | None = None
         self._load()
         threading.Thread(target=self._worker, daemon=True, name="video-render").start()
 

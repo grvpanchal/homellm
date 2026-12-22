@@ -31,8 +31,9 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 UNIT = "homellm-voice"
 SERVER = Path(__file__).with_name("voice_server.py")
@@ -65,7 +66,8 @@ class VoiceServer:
 
     def missing(self) -> list[str]:
         out = [k for k in ("python", "voices_dir") if not self.cfg.get(k)]
-        out += [str(self.cfg[k]) for k in ("python", "voices_dir") if self.cfg.get(k) and not Path(self.cfg[k]).exists()]
+        out += [str(self.cfg[k]) for k in ("python", "voices_dir")
+                if self.cfg.get(k) and not Path(self.cfg[k]).exists()]
         if not shutil.which("systemd-run"):
             out.append("systemd-run")
         return out
@@ -152,10 +154,11 @@ class VoiceServer:
                 with urllib.request.urlopen(req, timeout=600) as r:  # noqa: S310 - the local voice server
                     return r.read(), known[name]
             except urllib.error.HTTPError as e:
-                raise VoiceError(f"the voice server answered HTTP {e.code}: {e.read().decode('utf-8', 'replace')[:300]}",
-                                 e.code if e.code in (400, 404) else 503)
+                said = e.read().decode("utf-8", "replace")[:300]
+                raise VoiceError(f"the voice server answered HTTP {e.code}: {said}",
+                                 e.code if e.code in (400, 404) else 503) from e
             except (urllib.error.URLError, OSError, TimeoutError) as e:
-                raise VoiceError(f"the voice server failed: {e}")
+                raise VoiceError(f"the voice server failed: {e}") from e
             finally:
                 self.last_used = time.time()
 

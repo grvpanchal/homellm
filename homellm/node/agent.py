@@ -27,8 +27,8 @@ from zeroconf.asyncio import AsyncZeroconf
 
 from .. import NODE_PORT, SERVICE_TYPE, __version__, engine, hf, initcfg
 from ..common import (
-    DEFAULT_CONTEXT,
     CONFIG_DIR,
+    DEFAULT_CONTEXT,
     STATE_DIR,
     bearer_guard,
     gpu_processes,
@@ -41,9 +41,11 @@ from ..common import (
     save_yaml,
 )
 from .backends import Backend, BackendError, build_backends
-from .images import UNIT as IMAGE_UNIT, ImageError, ImageServer
+from .images import UNIT as IMAGE_UNIT
+from .images import ImageError, ImageServer
 from .video import VideoError, VideoRenderer
-from .voice import UNIT as VOICE_UNIT, VoiceError, VoiceServer
+from .voice import UNIT as VOICE_UNIT
+from .voice import VoiceError, VoiceServer
 
 log = logging.getLogger("homellm.node")
 
@@ -86,7 +88,7 @@ class Node:
         self.engine_busy = threading.Lock()
         for note in migration:
             self.event("info", f"config upgrade: {note}")
-        # a media-only node's GPU is for pictures, voices and video, never a language model (node.yaml media_only: true):
+        # a media-only node's GPU is for pictures, voices and video, never a language model (media_only: true):
         # 2026-11-28..30 the P40 hung or got Gemma OOM-killed each time a media model loaded beside Gemma 26B
         self.media_only = bool(self.cfg.get("media_only"))
         # image mode: the GPU draws pictures on demand, the active profile's engine stopped meanwhile (images.py)
@@ -165,8 +167,8 @@ class Node:
         if profile is not None and profile not in self.profiles():
             raise HTTPException(404, f"unknown profile {profile}")
         if profile is not None and self.media_only:
-            raise HTTPException(409, "this node is media-only (node.yaml media_only): its GPU holds the image, voice and "
-                                     "video models, not a language model")
+            raise HTTPException(409, "this node is media-only (node.yaml media_only): its GPU holds the image, "
+                                     "voice and video models, not a language model")
         with self.lock:
             self.active = profile
             self.stop_requested = profile is None
@@ -352,7 +354,8 @@ class Node:
             "profiles": profiles,
             "memory": memory_stats(), "gpus": gpu_stats(),
             "media_only": self.media_only,
-            "media": {"images": None if self.images is None else {"up": self.images.active, "resident": self.images.resident},
+            "media": {"images": None if self.images is None else {"up": self.images.active,
+                                                                  "resident": self.images.resident},
                       "voice": None if self.voice is None else {"up": self.voice.active},
                       "video": None if self.video is None else self.video.status()},
             "events": list(self.events)[-30:],
@@ -509,7 +512,7 @@ def create_app(token: str) -> FastAPI:
         try:
             return node.images.generate(body)
         except ImageError as e:
-            raise HTTPException(503, str(e))
+            raise HTTPException(503, str(e)) from e
 
     def _voice(authorization: str | None) -> VoiceServer:
         if node.voice is None:
@@ -526,11 +529,12 @@ def create_app(token: str) -> FastAPI:
     @app.post("/v1/audio/speech")
     def speech(body: dict = Body(...), authorization: str | None = Header(None)):
         """OpenAI-shaped text to speech (model, input, voice; a WAV back) in a voice cloned from a person's own
-        recording (voice mode, voice.py). Open on the LAN like the engine's own port, unless node.yaml sets voice.key."""
+        recording (voice mode, voice.py). Open on the LAN like the engine's own port, unless node.yaml sets
+        voice.key."""
         try:
             wav, sha = _voice(authorization).speak(body)
         except VoiceError as e:
-            raise HTTPException(e.status, str(e))
+            raise HTTPException(e.status, str(e)) from e
         return Response(content=wav, media_type="audio/wav", headers={"X-Voice-Sha256": sha})
 
     @app.get("/v1/audio/voices")
@@ -556,7 +560,7 @@ def create_app(token: str) -> FastAPI:
         try:
             return await asyncio.to_thread(video.submit, data, dict(request.query_params))
         except VideoError as e:
-            raise HTTPException(e.status, str(e))
+            raise HTTPException(e.status, str(e)) from e
 
     @app.get("/v1/video/renders")
     def video_renders(authorization: str | None = Header(None)):
@@ -567,14 +571,14 @@ def create_app(token: str) -> FastAPI:
         try:
             return _video(authorization).public(_video(authorization).get(job_id))
         except VideoError as e:
-            raise HTTPException(e.status, str(e))
+            raise HTTPException(e.status, str(e)) from e
 
     @app.get("/v1/video/renders/{job_id}/file")
     def video_render_file(job_id: str, authorization: str | None = Header(None)):
         try:
             path = _video(authorization).file(job_id)
         except VideoError as e:
-            raise HTTPException(e.status, str(e))
+            raise HTTPException(e.status, str(e)) from e
         return FileResponse(path, filename=f"{job_id}{path.suffix}")
 
     @app.delete("/v1/video/renders/{job_id}")
@@ -582,7 +586,7 @@ def create_app(token: str) -> FastAPI:
         try:
             return _video(authorization).cancel(job_id)
         except VideoError as e:
-            raise HTTPException(e.status, str(e))
+            raise HTTPException(e.status, str(e)) from e
 
     @app.get("/logs", dependencies=[auth])
     def logs(lines: int = 100):
